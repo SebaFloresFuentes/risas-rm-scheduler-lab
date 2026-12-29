@@ -1,0 +1,78 @@
+name: RadarRisas - Verificación comercial
+'on':
+  workflow_dispatch:
+    inputs:
+      write_enabled:
+        description: Actualizar campos comerciales mediante RPC protegida
+        required: false
+        type: boolean
+        default: false
+      trigger:
+        description: 'Origen del despacho (external_schedule: reservado al programador externo, sin escritura)'
+        required: false
+        type: choice
+        options:
+          - manual
+          - external_schedule
+        default: manual
+      slot:
+        description: Franja del programador externo (<ciclo>@AAAA-MM-DDTHH:MMZ); vacío en despachos manuales
+        required: false
+        type: string
+        default: ''
+      upcoming_hours:
+        description: 'Horizonte: 0 = completo, 36 = solo próximas 36 horas'
+        required: false
+        type: choice
+        options:
+          - '0'
+          - '36'
+        default: '0'
+  schedule:
+    - cron: 41 */3 * * *
+    - cron: 13 * * * *
+run-name: ${{ github.event_name == 'schedule' && format('schedule {0}', github.event.schedule) || (inputs.trigger == 'external_schedule' && format('external_schedule {0}', inputs.slot)) || github.workflow }}
+permissions:
+  contents: read
+concurrency:
+  group: ${{ (github.event_name == 'schedule' || (inputs.write_enabled && github.actor_id == '49701603') || (inputs.trigger == 'external_schedule' && github.actor_id == '366163256' && vars.RADARRISAS_EXTERNAL_WRITE_ENABLED == 'true')) && 'risas-rm-commercial-verification' || format('risas-rm-commercial-verification-readonly-{0}', github.run_id) }}
+  cancel-in-progress: false
+jobs:
+  coordinate:
+    name: Coordinar ciclo
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      proceed: ${{ steps.decide.outputs.proceed }}
+      upcoming_hours: ${{ steps.decide.outputs.upcoming_hours }}
+      reason: ${{ steps.decide.outputs.reason }}
+    steps:
+      - name: Descargar coordinador
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: scheduler
+      - name: Decidir
+        id: decide
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RADARRISAS_SCHEDULE: ${{ github.event.schedule }}
+          RADARRISAS_EXTERNAL_PRIMARY: ${{ vars.RADARRISAS_EXTERNAL_WRITE_ENABLED == 'true' && 'true' || 'false' }}
+          INPUT_TRIGGER: ${{ inputs.trigger }}
+          INPUT_SLOT: ${{ inputs.slot }}
+          INPUT_UPCOMING_HOURS: ${{ inputs.upcoming_hours }}
+          INPUT_WRITE_ENABLED: ${{ inputs.write_enabled }}
+        run: node scheduler/coordinate-run.mjs
+  verify:
+    name: Verificar precios y disponibilidad · ${{ ((github.event_name == 'workflow_dispatch' && inputs.write_enabled && github.actor_id == '49701603' && github.triggering_actor == github.actor && inputs.trigger != 'external_schedule' && 'true') || (github.event_name == 'schedule' && (github.run_attempt == '1' || github.triggering_actor == github.actor) && vars.RADARRISAS_WRITE_ENABLED) || (github.event_name == 'workflow_dispatch' && inputs.trigger == 'external_schedule' && !inputs.write_enabled && github.actor_id == '366163256' && github.triggering_actor == github.actor && github.run_attempt == '1' && needs.coordinate.outputs.proceed == 'true' && vars.RADARRISAS_EXTERNAL_WRITE_ENABLED == 'true' && vars.RADARRISAS_WRITE_ENABLED) || 'false') == 'true' && 'escritura' || 'ensayo' }}
+    needs: coordinate
+    if: '!cancelled() && github.ref == ''refs/heads/main'' && (needs.coordinate.outputs.proceed == ''true'' || (github.event_name == ''schedule'' && needs.coordinate.result != ''success'')) && (github.run_attempt == ''1'' || github.triggering_actor == github.actor) && (github.event_name != ''workflow_dispatch'' || !inputs.write_enabled || (github.actor_id == ''49701603'' && github.triggering_actor == github.actor && inputs.trigger != ''external_schedule'')) && (github.event_name != ''workflow_dispatch'' || inputs.trigger != ''external_schedule'' || (github.actor_id == ''366163256'' && github.triggering_actor == github.actor && github.run_attempt == ''1'' && !inputs.write_enabled))'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Laboratorio
+        run: 'sleep 60; echo "laboratorio: sin efectos"'
