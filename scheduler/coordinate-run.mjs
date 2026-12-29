@@ -4,7 +4,7 @@
 // Las entradas del despacho llegan por variables de entorno (nunca
 // interpoladas en el script) y se validan en decideRun.
 import { appendFileSync } from 'node:fs';
-import { decideRun, WORKFLOWS, EXTERNAL_TITLE } from './coordination.mjs';
+import { decideRun, WORKFLOWS, EXTERNAL_TITLE, SCHEDULE_TITLE } from './coordination.mjs';
 
 const env = process.env;
 const workflow = String(env.GITHUB_WORKFLOW_REF ?? '').split('@')[0].split('/').pop();
@@ -17,12 +17,12 @@ export function lookbackMinutes(workflowFile) {
   return Math.max(240, ...cycles.map((cycle) => cycle.coverMinutes ?? 0));
 }
 
-// Añade a cada despacho externo su job productivo, para distinguir el trabajo real
+// Añade a cada ciclo (externo o de cron) su job productivo, para distinguir el trabajo real
 // de un ensayo u omisión. Sin respuesta se deja sin anotar (se trata como antes).
 export async function annotateExternalRuns({ fetchImpl = fetch, repo, token, runs, limit = 40 }) {
   if (!Array.isArray(runs)) return runs;
-  const external = runs.filter((run) => String(run.display_title ?? '').startsWith(`${EXTERNAL_TITLE} `)).slice(0, limit);
-  await Promise.all(external.map(async (run) => {
+  const cycles = runs.filter((run) => [EXTERNAL_TITLE, SCHEDULE_TITLE].some((title) => String(run.display_title ?? '').startsWith(`${title} `))).slice(0, limit);
+  await Promise.all(cycles.map(async (run) => {
     try {
       const response = await fetchImpl(`https://api.github.com/repos/${repo}/actions/runs/${run.id}/jobs?filter=latest&per_page=20`, { headers: { accept: 'application/vnd.github+json', authorization: `Bearer ${token}`, 'x-github-api-version': '2022-11-28' }, signal: AbortSignal.timeout(15_000) });
       if (!response.ok) return;

@@ -28,9 +28,9 @@ export const WORKFLOWS = {
   // curso) cubre el cron de GitHub del mismo ciclo cuando el programador
   // externo es el principal. El descubrimiento externo (11:17Z) precede en 1 h
   // al cron (12:17Z), que GitHub puede retrasar varias horas: 20 h.
-  'discover-events.yml': { cycles: { discovery: { upcomingHours: null, coverMinutes: 1200 } }, crons: { '17 12 * * *': 'discovery' } },
+  'discover-events.yml': { cycles: { discovery: { upcomingHours: null, coverMinutes: 1200, doneMinutes: 360 } }, crons: { '17 12 * * *': 'discovery' } },
   'verify-commercial.yml': {
-    cycles: { commercial: { upcomingHours: '0', coverMinutes: 90 }, commercial_upcoming: { upcomingHours: '36', coverMinutes: 50 } },
+    cycles: { commercial: { upcomingHours: '0', coverMinutes: 90, doneMinutes: 20 }, commercial_upcoming: { upcomingHours: '36', coverMinutes: 50, doneMinutes: 25 } },
     crons: { '41 */3 * * *': 'commercial', '13 * * * *': 'commercial_upcoming' },
   },
   // Ensayo dirigido a staging (solo despacho, sin cron).
@@ -41,6 +41,7 @@ export const WORKFLOWS = {
 // es la única señal visible desde la API de si una ejecución podía escribir.
 export const DRY_RUN_SUFFIX = '· ensayo';
 export const isDryRunJob = (job) => String(job?.name ?? '').endsWith(DRY_RUN_SUFFIX);
+export const isWriteJob = (job) => String(job?.name ?? '').endsWith('· escritura');
 
 /** ¿Hizo (o hace) esta ejecución trabajo real? `run.mainJob` lo añade coordinate-run.mjs. */
 const didRealWork = (run) => !run.mainJob || (run.mainJob.conclusion !== 'skipped' && !isDryRunJob(run.mainJob));
@@ -183,7 +184,19 @@ export function decideRun(ctx) {
   const earlier = runs.find((run) => run.id < ctx.runId && titleOf(run) === title && isTrustedRun(run)
     && !(run.status === 'completed' && run.conclusion === 'cancelled'));
   if (earlier) return { ...stop('duplicate_slot'), duplicateOf: earlier.id };
-  return { proceed: true, reason: 'external_dispatch', upcomingHours: horizonFor(slot.cycle) };
+  // Segunda barrera contra escrituras repetidas: el Worker revisa pocas ejecuciones (límite de
+  // subpeticiones) y puede despachar un ciclo ya hecho; aquí se comprueba sin ese límite y, como
+  // `concurrency` serializa, la ejecución anterior ya terminó. Solo se omite con prueba positiva
+  // de escritura correcta; ante la duda se continúa y el motivo lo declara.
+  const upcomingHours = horizonFor(slot.cycle);
+  const escalated = upcomingHours !== (expectedHours ?? '0');
+  const since = ctx.nowMs - (spec.cycles[slot.cycle].doneMinutes ?? 0) * 60_000;
+  const recent = runs.filter((run) => run.id !== ctx.runId && cycleOfRun(run, ctx.workflow) === slot.cycle
+    && run.status === 'completed' && run.conclusion === 'success' && Date.parse(run.created_at) >= since);
+  const done = recent.find((run) => run.mainJob?.conclusion === 'success' && isWriteJob(run.mainJob));
+  if (done && !escalated) return { ...stop('already_completed'), coveringRunId: done.id };
+  const unverified = !done && recent.some((run) => !run.mainJob);
+  return { proceed: true, reason: unverified ? 'external_dispatch_unverified' : 'external_dispatch', upcomingHours };
 }
 
 // Compatibilidad con el prototipo anterior (solo decisión del respaldo).
