@@ -137,7 +137,10 @@ export function decideRun(ctx) {
   if (ctx.event === 'schedule') {
     const cycle = spec.crons[ctx.schedule];
     if (!cycle) return { proceed: true, reason: 'unknown_schedule_fail_open', upcomingHours: '0' };
-    if (ctx.externalPrimary && runs) {
+    // Con programador externo, el cron es un segundo escritor: sin evidencia completa no escribe
+    // (lo recupera el siguiente despacho o cron). Sin él, es el único y ejecuta ante la duda.
+    if (ctx.externalPrimary) {
+      if (!runs) return stop('backup_no_evidence');
       const covering = runs.find((run) => run.id !== ctx.runId
         && run.event === 'workflow_dispatch'
         && cycleOfRun(run, ctx.workflow) === cycle
@@ -146,6 +149,10 @@ export function decideRun(ctx) {
         && Date.parse(run.created_at) >= ctx.nowMs - (spec.cycles[cycle]?.coverMinutes ?? 90) * 60_000
         && (run.status !== 'completed' || run.conclusion === 'success'));
       if (covering) return { proceed: false, reason: 'covered_by_external', upcomingHours: '0', coveringRunId: covering.id };
+      const unverified = runs.find((run) => run.id !== ctx.runId && cycleOfRun(run, ctx.workflow) === cycle && !run.mainJob
+        && run.status === 'completed' && run.conclusion === 'success'
+        && Date.parse(run.created_at) >= ctx.nowMs - (spec.cycles[cycle]?.coverMinutes ?? 90) * 60_000);
+      if (unverified) return { ...stop('backup_unverified'), coveringRunId: unverified.id };
     }
     // Respaldo: ante cualquier duda (API caída, sin evidencia) se ejecuta.
     return { proceed: true, reason: runs ? 'backup_needed' : 'no_evidence_fail_open', upcomingHours: horizonFor(cycle) };

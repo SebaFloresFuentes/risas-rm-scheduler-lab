@@ -83,8 +83,8 @@ async function main() {
 
 if (import.meta.url === `file://${process.argv[1]}`) {
   main().catch((error) => {
-    // Error inesperado: el respaldo programado continúa; todo lo demás se omite.
-    const proceed = process.env.GITHUB_EVENT_NAME === 'schedule';
+    // Error inesperado: el respaldo programado continúa solo si es el único escritor.
+    const proceed = process.env.GITHUB_EVENT_NAME === 'schedule' && process.env.RADARRISAS_EXTERNAL_PRIMARY !== 'true';
     if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `proceed=${proceed}\nupcoming_hours=0\nreason=coordinator_error\n`);
     console.log(`::warning::Error de coordinación (${String(error?.message).slice(0, 200)}); proceed=${proceed}.`);
   });
