@@ -186,8 +186,9 @@ export function decideRun(ctx) {
   if (earlier) return { ...stop('duplicate_slot'), duplicateOf: earlier.id };
   // Segunda barrera contra escrituras repetidas: el Worker revisa pocas ejecuciones (límite de
   // subpeticiones) y puede despachar un ciclo ya hecho; aquí se comprueba sin ese límite y, como
-  // `concurrency` serializa, la ejecución anterior ya terminó. Solo se omite con prueba positiva
-  // de escritura correcta; ante la duda se continúa y el motivo lo declara.
+  // `concurrency` serializa, la ejecución anterior ya terminó. Se omite con prueba de escritura
+  // correcta y también si una ejecución reciente correcta no se puede verificar: el ciclo se
+  // recupera con el siguiente despacho o con el cron de GitHub.
   const upcomingHours = horizonFor(slot.cycle);
   const escalated = upcomingHours !== (expectedHours ?? '0');
   const since = ctx.nowMs - (spec.cycles[slot.cycle].doneMinutes ?? 0) * 60_000;
@@ -196,7 +197,8 @@ export function decideRun(ctx) {
   const done = recent.find((run) => run.mainJob?.conclusion === 'success' && isWriteJob(run.mainJob));
   if (done && !escalated) return { ...stop('already_completed'), coveringRunId: done.id };
   const unverified = !done && recent.some((run) => !run.mainJob);
-  return { proceed: true, reason: unverified ? 'external_dispatch_unverified' : 'external_dispatch', upcomingHours };
+  if (unverified && !escalated) return stop('external_dispatch_unverified');
+  return { proceed: true, reason: 'external_dispatch', upcomingHours };
 }
 
 // Compatibilidad con el prototipo anterior (solo decisión del respaldo).
