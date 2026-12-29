@@ -131,6 +131,22 @@ export async function runCoverage(fetchImpl, token, run, cycle, nowMs) {
   return { state: 'covers' };
 }
 
+// Presupuesto del plan gratuito (50 subpeticiones por invocación). El disparo `:13`
+// hace ciclo y recuperación a la vez; con estos topes su peor caso es 32:
+// token 1 + ciclo (ping 2, lista 1, trabajos 6, despacho 5) + recuperación (lista 1, trabajos 10, despacho 5, ping 1).
+export const MAX_JOB_LOOKUPS = { cycle: 6, recovery: 10 };
+
+/** ¿Hace falta leer los trabajos? Cancelada, fallida o de otro horizonte se descartan solo con la lista. */
+const needsJobs = (run, cycle) => !(run.status === 'completed' && (run.conclusion === 'cancelled' || FAILED.has(run.conclusion)))
+  && compatibleCycle(cycleOfRun(run, cycle.workflow), cycle.name);
+
+async function listRuns(fetchImpl, token, path) {
+  const runs = (await gh(fetchImpl, path, { token }))?.workflow_runs;
+  // Sin la lista no hay evidencia: no se despacha a ciegas (el cron de GitHub respalda).
+  if (!Array.isArray(runs)) throw new Error('GitHub devolvió una respuesta incompleta');
+  return runs;
+}
+
 /**
  * Evita duplicados sin perder franjas: busca ejecuciones recientes del mismo
  * workflow y solo las que cubrieron de verdad el ciclo detienen el despacho.
@@ -139,9 +155,12 @@ export async function runCoverage(fetchImpl, token, run, cycle, nowMs) {
  */
 export async function findCoverage(fetchImpl, token, cycle, nowMs) {
   const since = new Date(nowMs - cycle.minGapMinutes * 60_000).toISOString();
-  const runs = await gh(fetchImpl, `/repos/${REPO}/actions/workflows/${cycle.workflow}/runs?branch=${cycle.ref ?? REF}&created=%3E%3D${encodeURIComponent(since)}&per_page=10`, { token });
+  const runs = await listRuns(fetchImpl, token, `/repos/${REPO}/actions/workflows/${cycle.workflow}/runs?branch=${cycle.ref ?? REF}&created=%3E%3D${encodeURIComponent(since)}&per_page=10`);
   const result = { covering: null, failed: null, ignored: {} };
-  for (const run of runs?.workflow_runs ?? []) {
+  let lookups = 0;
+  for (const run of runs) {
+    // Agotado el tope, lo no revisado no cubre: se despacha (serializado por `concurrency`) y queda anotado.
+    if (needsJobs(run, cycle) && ++lookups > MAX_JOB_LOOKUPS.cycle) { result.ignored.unchecked = (result.ignored.unchecked ?? 0) + 1; continue; }
     const coverage = await runCoverage(fetchImpl, token, run, cycle, nowMs);
     if (coverage.state === 'covers') { result.covering = { run, ...coverage }; break; }
     if (coverage.state === 'failed') result.failed ??= run;
@@ -200,22 +219,25 @@ export const DISCOVERY_RECOVERY = { cycle: { name: 'discovery', workflow: 'disco
  * correcto o en curso, y como mucho un intento propio cada 6 h. Los ensayos no
  * cuentan como ciclo cubierto. El modo de escritura lo sigue decidiendo el workflow.
  */
-export async function recoverDiscovery(env, { fetchImpl = fetch, nowMs = Date.now(), sleep } = {}) {
+export async function recoverDiscovery(env, { fetchImpl = fetch, nowMs = Date.now(), sleep, getToken } = {}) {
   const { cycle, attemptGapMinutes } = DISCOVERY_RECOVERY;
   if (env.SCHEDULER_PAUSED === 'true') return { cycle: 'discovery_recovery', status: 'paused' };
   try {
-    const token = await installationToken(env, fetchImpl, nowMs);
+    const token = await (getToken ? getToken() : installationToken(env, fetchImpl, nowMs));
     const since = new Date(nowMs - cycle.minGapMinutes * 60_000).toISOString();
-    const runs = (await gh(fetchImpl, `/repos/${REPO}/actions/workflows/${cycle.workflow}/runs?branch=${REF}&created=%3E%3D${encodeURIComponent(since)}&per_page=30`, { token }))?.workflow_runs ?? [];
+    const runs = await listRuns(fetchImpl, token, `/repos/${REPO}/actions/workflows/${cycle.workflow}/runs?branch=${REF}&created=%3E%3D${encodeURIComponent(since)}&per_page=30`);
     const recentAttempt = runs.find((run) => cycleOfRun(run, cycle.workflow) === 'discovery' && String(run.display_title ?? '').startsWith('external_schedule ')
       && run.conclusion !== 'cancelled' && Date.parse(run.created_at) >= nowMs - attemptGapMinutes * 60_000);
     if (recentAttempt) return { cycle: 'discovery_recovery', status: 'skipped_recent_attempt', runId: recentAttempt.id };
+    let lookups = 0;
+    let unchecked = 0;
     for (const run of runs) {
+      if (needsJobs(run, cycle) && ++lookups > MAX_JOB_LOOKUPS.recovery) { unchecked += 1; continue; }
       const coverage = await runCoverage(fetchImpl, token, run, cycle, nowMs);
       if (coverage.state === 'covers') return { cycle: 'discovery_recovery', status: 'not_needed', runId: run.id };
     }
     const slot = slotKey(cycle, nowMs);
-    const outcome = { cycle: 'discovery_recovery', status: 'dispatched', slot, run: await dispatchWithRetry(fetchImpl, token, cycle, { sleep, slot, nowMs }) };
+    const outcome = { cycle: 'discovery_recovery', status: 'dispatched', slot, run: await dispatchWithRetry(fetchImpl, token, cycle, { sleep, slot, nowMs }), ...(unchecked ? { unchecked } : {}) };
     await ping(fetchImpl, env.HEALTHCHECKS_DISPATCHER_URL, '', JSON.stringify(outcome));
     return outcome;
   } catch (error) {
@@ -229,7 +251,7 @@ async function ping(fetchImpl, url, suffix, body) {
   try { await fetchImpl(`${url}${suffix}`, { method: 'POST', body: String(body ?? '').slice(0, 1000) }); } catch { /* la vigilancia nunca bloquea el despacho */ }
 }
 
-export async function runCycle(cron, env, { fetchImpl = fetch, nowMs = Date.now(), sleep, cycleOverride } = {}) {
+export async function runCycle(cron, env, { fetchImpl = fetch, nowMs = Date.now(), sleep, cycleOverride, getToken } = {}) {
   const cycle = cycleOverride ?? CYCLES[cron];
   if (!cycle) throw new Error(`Cron no reconocido: ${cron}`);
   if (cycle.skipUtcHourMultipleOf && new Date(nowMs).getUTCHours() % cycle.skipUtcHourMultipleOf === 0) {
@@ -244,7 +266,7 @@ export async function runCycle(cron, env, { fetchImpl = fetch, nowMs = Date.now(
   }
   await ping(fetchImpl, env.HEALTHCHECKS_DISPATCHER_URL, '/start');
   try {
-    const token = await installationToken(env, fetchImpl, nowMs);
+    const token = await (getToken ? getToken() : installationToken(env, fetchImpl, nowMs));
     const coverage = await findCoverage(fetchImpl, token, cycle, nowMs);
     const ignored = Object.keys(coverage.ignored).length ? { ignored: coverage.ignored } : {};
     const outcome = coverage.covering
@@ -307,9 +329,12 @@ async function constantTimeEqual(a, b) {
 
 const worker = {
   async scheduled(controller, env, ctx) {
-    ctx.waitUntil(runCycle(controller.cron, env));
+    // Un solo token de instalación por invocación, compartido entre ciclo y recuperación.
+    let token;
+    const getToken = () => (token ??= installationToken(env, fetch, Date.now()));
+    ctx.waitUntil(runCycle(controller.cron, env, { getToken }));
     // El disparo horario comprueba además si se perdió el descubrimiento del día.
-    if (controller.cron === '13 * * * *') ctx.waitUntil(recoverDiscovery(env));
+    if (controller.cron === '13 * * * *') ctx.waitUntil(recoverDiscovery(env, { getToken }));
   },
   // Ninguna ruta HTTP despacha workflows. La única ruta es la autoprueba de
   // lectura, que solo existe si se carga el secreto SELFTEST_TOKEN (≥ 32
