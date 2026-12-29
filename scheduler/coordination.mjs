@@ -16,7 +16,7 @@
 // (también las canceladas), es la fuente de verdad de lo que realmente corrió y
 // no añade credenciales ni servicios.
 
-export const BOT_ACTOR_ID = '366163256';
+export const BOT_ACTOR_ID = '49701603';
 export const OWNER_ACTOR_ID = '49701603';
 export const EXTERNAL_TITLE = 'external_schedule';
 export const SCHEDULE_TITLE = 'schedule';
